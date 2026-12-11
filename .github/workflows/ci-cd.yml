@@ -1,0 +1,53 @@
+name: HST-01 CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  ci-verify:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff pytest
+
+      - name: Lint check (syntax & imports)
+        run: ruff check . --select E9,F63,F7,F82
+
+      - name: Run deterministic invariant tests (Zero LLM cost)
+        env:
+          TEST_MODE: "true"
+        run: pytest tests/test_invariants.py -v
+
+  cd-deploy:
+    needs: ci-verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger Render / Railway Deploy Hook
+        run: |
+          if [ -z "${{ secrets.DEPLOY_HOOK_URL }}" ]; then
+            echo "DEPLOY_HOOK_URL secret not set. Skipping deploy."
+            exit 1
+          fi
+          curl -fsSL -X POST "${{ secrets.DEPLOY_HOOK_URL }}"
