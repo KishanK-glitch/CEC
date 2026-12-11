@@ -1,57 +1,104 @@
+import json
 import os
+import time
 from typing import Optional, Type, TypeVar
+
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from google.genai.errors import APIError
-from pydantic import BaseModel
+from groq import APIError, Groq
+from pydantic import BaseModel, ValidationError
+
 from core.schemas import NegotiationProposal, ProposedDAG, WorkflowRequest
 
 load_dotenv()
 
 T = TypeVar("T", bound=BaseModel)
 
-# Put your fastest verified model first, followed by backups from your ping test
-MODEL_CHAIN = [
+# Models supporting native json_schema vs json_object fallback
+GROQ_SCHEMA_MODELS = [
     m.strip()
     for m in os.getenv(
-        "GEMINI_MODEL_CHAIN",
-        "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+        "GROQ_MODEL_CHAIN",
+        "openai/gpt-oss-120b,openai/gpt-oss-20b",
     ).split(",")
     if m.strip()
 ]
+GROQ_JSON_FALLBACK = "llama-3.3-70b-versatile"
+FALLBACK_CODES = {400, 404, 429, 500, 503, 504}
 
 
-def _get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
+def _get_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set in environment.")
-    return genai.Client(api_key=api_key)
+        raise RuntimeError("GROQ_API_KEY is not set in environment.")
+    return Groq(api_key=api_key)
 
 
 def _generate_structured(prompt: str, schema: Type[T], temperature: float) -> T:
     client = _get_client()
+    json_schema = schema.model_json_schema()
     last_err: Optional[Exception] = None
 
-    for model_id in MODEL_CHAIN:
-        try:
-            response = client.models.generate_content(
-                model=model_id,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
+    for attempt in range(2):
+        # 1. Try native Structured Outputs (json_schema, best-effort mode for Pydantic optional fields)
+        for model_id in GROQ_SCHEMA_MODELS:
+            try:
+                resp = client.chat.completions.create(
+                    model=model_id,
+                    messages=[
+                        {"role": "system", "content": "Respond strictly in valid JSON matching the requested schema."},
+                        {"role": "user", "content": prompt},
+                    ],
                     temperature=temperature,
-                ),
-            )
-            return schema.model_validate_json(response.text)
-        except APIError as exc:
-            last_err = exc
-            if getattr(exc, "code", None) in (429, 503):
-                continue
-            raise
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": schema.__name__,
+                            "strict": False,
+                            "schema": json_schema,
+                        },
+                    },
+                )
+                content = resp.choices[0].message.content
+                if not content:
+                    raise RuntimeError(f"{model_id} returned empty content")
+                return schema.model_validate_json(content)
+            except (APIError, ValidationError, RuntimeError) as exc:
+                last_err = exc
+                code = getattr(exc, "status_code", None)
+                if code is None or code in FALLBACK_CODES:
+                    print(f"  [groq fallback] {model_id} failed ({code or type(exc).__name__}), trying next...", flush=True)
+                    continue
+                raise
 
-    raise RuntimeError(f"All Gemini models in chain failed. Last error: {last_err}")
+        # 2. Fallback to llama-3.3-70b-versatile with json_object mode + explicit schema in prompt
+        try:
+            resp = client.chat.completions.create(
+                model=GROQ_JSON_FALLBACK,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return ONLY a single valid JSON object matching this JSON Schema:\n"
+                            f"{json.dumps(json_schema)}"
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=temperature,
+                response_format={"type": "json_object"},
+            )
+            content = resp.choices[0].message.content
+            if not content:
+                raise RuntimeError(f"{GROQ_JSON_FALLBACK} returned empty content")
+            return schema.model_validate_json(content)
+        except (APIError, ValidationError, RuntimeError) as exc:
+            last_err = exc
+            print(f"  [groq fallback] {GROQ_JSON_FALLBACK} failed ({type(exc).__name__})", flush=True)
+
+        if attempt == 0:
+            time.sleep(2.0)
+
+    raise RuntimeError(f"All Groq models failed. Last error: {last_err}")
 
 
 def propose_dag(
