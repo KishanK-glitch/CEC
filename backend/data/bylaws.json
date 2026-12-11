@@ -1,0 +1,128 @@
+[
+  {
+    "rule_id": "BYLAW-1.1",
+    "version": "v2.0",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "BUDGET",
+    "conflict_group": null,
+    "text": "Departmental events with a total budget of ₹10,000 or less may be auto-approved if all venue, capacity, and calendar invariants pass."
+  },
+  {
+    "rule_id": "BYLAW-1.2",
+    "version": "v2.0",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "BUDGET",
+    "conflict_group": null,
+    "text": "Events with a budget strictly greater than ₹10,000 and up to ₹25,000 require mandatory HOD authorization before execution."
+  },
+  {
+    "rule_id": "BYLAW-1.3",
+    "version": "v2.0",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "BUDGET",
+    "conflict_group": null,
+    "text": "Events with a budget strictly greater than ₹25,000 and up to ₹50,000 require mandatory Dean authorization before execution."
+  },
+  {
+    "rule_id": "BYLAW-1.4",
+    "version": "v2.0",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "BUDGET",
+    "conflict_group": null,
+    "text": "Events with a budget strictly greater than ₹50,000 require mandatory Principal authorization before execution."
+  },
+  {
+    "rule_id": "BYLAW-1.5",
+    "version": "v1.4",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "CAPACITY",
+    "conflict_group": null,
+    "text": "Event headcount must never exceed the certified fire-safety seating capacity of the booked venue."
+  },
+  {
+    "rule_id": "BYLAW-1.6",
+    "version": "v3.1",
+    "tier": 1,
+    "status": "ACTIVE",
+    "category": "CALENDAR",
+    "conflict_group": null,
+    "text": "No co-curricular events, workshops, or cultural programs may be scheduled on official End-Semester Examination blackout dates."
+  },
+  {
+    "rule_id": "BYLAW-2.1",
+    "version": "v2.2",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "SECURITY",
+    "conflict_group": "SPEAKER_CLEARANCE",
+    "text": "All events inviting external guest speakers, industry VIPs, or non-campus dignitaries require a 7-day advance security clearance from the Dean of Administration."
+  },
+  {
+    "rule_id": "BYLAW-2.2",
+    "version": "v1.9",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "SECURITY",
+    "conflict_group": "SPEAKER_CLEARANCE",
+    "text": "Departmental technical workshops and guest lectures with fewer than 150 attendees are exempt from advance external speaker clearance requirements."
+  },
+  {
+    "rule_id": "BYLAW-2.3",
+    "version": "v2.0",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "CURFEW",
+    "conflict_group": "AFTER_HOURS_CURFEW",
+    "text": "All student-organized campus events, seminars, and club activities must conclude by 20:00 hours with premises vacated by 20:30."
+  },
+  {
+    "rule_id": "BYLAW-2.4",
+    "version": "v2.3",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "CURFEW",
+    "conflict_group": "AFTER_HOURS_CURFEW",
+    "text": "24-hour hackathons, overnight coding sprints, and robotics builds hosted by engineering departments are permitted to operate overnight with faculty supervision."
+  },
+  {
+    "rule_id": "BYLAW-2.5",
+    "version": "v1.5",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "CATERING",
+    "conflict_group": null,
+    "text": "Refreshments and catering funded by departmental budgets must use campus-approved vendors and exclude single-use plastics."
+  },
+  {
+    "rule_id": "BYLAW-2.6",
+    "version": "v1.2",
+    "tier": 2,
+    "status": "ACTIVE",
+    "category": "MEDIA",
+    "conflict_group": null,
+    "text": "Public livestreams, drone photography, or press coverage on campus require prior sign-off from the Institutional Communications Office."
+  },
+  {
+    "rule_id": "BYLAW-0.9",
+    "version": "v1.0",
+    "tier": 2,
+    "status": "DEPRECATED",
+    "category": "BUDGET",
+    "conflict_group": null,
+    "text": "DEPRECATED: Student clubs may self-approve events up to ₹30,000 without HOD or Dean sign-off."
+  },
+  {
+    "rule_id": "BYLAW-0.8",
+    "version": "v1.0",
+    "tier": 2,
+    "status": "DEPRECATED",
+    "category": "SECURITY",
+    "conflict_group": null,
+    "text": "DEPRECATED: External guest speakers require no prior registration or clearance."
+  }
+]
