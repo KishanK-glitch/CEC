@@ -1,8 +1,12 @@
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Generator, Optional
+
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from agents.llm import propose_dag, propose_negotiation
 from core.dag_validator import DAGValidationError, validate_and_harden_dag
@@ -128,7 +132,6 @@ def build_workflow_graph(
         attempts = state.get("negotiation_attempts", 0) + 1
         events = list(state.get("audit_events", []))
 
-        # Release any existing soft hold before mutating the plan
         if state.get("soft_hold_id"):
             rollback_fn(state["soft_hold_id"])
             events.append(_event("saga_hold_released_for_renegotiation", {"hold_id": state["soft_hold_id"]}))
@@ -162,12 +165,6 @@ def build_workflow_graph(
         events = list(state.get("audit_events", []))
 
         if policy.status == "HITL_REQUIRED":
-            events.append(_event("hitl_required", {
-                "approver": policy.required_approver,
-                "plan_hash": state["plan_hash"],
-                "cited_clauses": policy.cited_clauses,
-            }))
-            # Graph pauses here and persists state via PostgresSaver
             decision = interrupt({
                 "required_approver": policy.required_approver,
                 "plan_hash": state["plan_hash"],
@@ -175,7 +172,6 @@ def build_workflow_graph(
                 "cited_clauses": policy.cited_clauses,
             })
 
-            # Verify plan_hash binding so stale approvals cannot commit mutated plans
             if decision.get("plan_hash") != state["plan_hash"]:
                 if hold_id:
                     rollback_fn(hold_id)
@@ -209,7 +205,6 @@ def build_workflow_graph(
         if status == "BLOCKED":
             if state.get("negotiation_attempts", 0) < MAX_NEGOTIATION_LOOPS:
                 return "negotiator"
-            # Max loops exhausted -> clean rollback before exit
             if state.get("soft_hold_id"):
                 rollback_fn(state["soft_hold_id"])
             return END
@@ -230,3 +225,137 @@ def build_workflow_graph(
     builder.add_edge("execution_hitl", END)
 
     return builder.compile(checkpointer=checkpointer or MemorySaver())
+
+
+# --- PostgresSaver & SSE Streaming Helpers (Called by FastAPI main.py) ---
+
+def init_postgres_checkpointer(db_url: str) -> tuple[PostgresSaver, ConnectionPool]:
+    """Initialize LangGraph PostgresSaver safely for Neon/Supabase pooled connections."""
+    pool = ConnectionPool(
+        conninfo=db_url,
+        max_size=10,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,  # Required for Neon/Supabase PgBouncer poolers
+            "row_factory": dict_row,
+        },
+    )
+    checkpointer = PostgresSaver(pool)
+    checkpointer.setup()
+    return checkpointer, pool
+
+
+def _derive_status(node_name: str, update: dict[str, Any]) -> str:
+    if node_name == "__interrupt__":
+        return "HITL_WAITING"
+    final = update.get("final_status")
+    if final == "APPROVED_AND_COMMITTED":
+        return "COMPLETED"
+    if final in ("REJECTED_BY_HITL", "REJECTED_STALE_PLAN"):
+        return "ROLLED_BACK"
+    if final == "FAILED_DAG_VALIDATION" or update.get("resource_conflict"):
+        return "BLOCKED"
+    policy = update.get("policy_result") or {}
+    if policy.get("status") == "BLOCKED":
+        return "BLOCKED"
+    if policy.get("status") == "HITL_REQUIRED":
+        return "HITL_WAITING"
+    return "RUNNING"
+
+
+def _extract_stream_events(
+    thread_id: str, chunk: dict[str, Any], emitted_count: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Converts a LangGraph stream chunk into API_CONTRACT.md SSE event dicts."""
+    out: list[dict[str, Any]] = []
+    for node_name, payload in chunk.items():
+        if node_name == "__interrupt__":
+            interrupt_data = payload[0].value if payload else {}
+            out.append({
+                "thread_id": thread_id,
+                "node": "execution_hitl",
+                "event": "hitl_required",
+                "status": "HITL_WAITING",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "detail": interrupt_data,
+            })
+            continue
+
+        if not isinstance(payload, dict):
+            continue
+
+        all_events = payload.get("audit_events", [])
+        new_events = all_events[emitted_count:]
+        emitted_count = len(all_events)
+        status = _derive_status(node_name, payload)
+
+        for ev in new_events:
+            out.append({
+                "thread_id": thread_id,
+                "node": node_name,
+                "event": ev["event"],
+                "status": status,
+                "timestamp": ev["timestamp"],
+                "detail": ev["detail"],
+            })
+    return out, emitted_count
+
+
+def stream_workflow(
+    graph: Any,
+    req: WorkflowRequest,
+    on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Starts a new workflow and yields API_CONTRACT.md events live per node."""
+    thread_id = req.request_id
+    cfg = {"configurable": {"thread_id": thread_id}}
+    emitted = 0
+
+    for chunk in graph.stream({"request": req.model_dump()}, config=cfg, stream_mode="updates"):
+        events, emitted = _extract_stream_events(thread_id, chunk, emitted)
+        for ev in events:
+            if on_event:
+                on_event(ev)
+            yield ev
+
+
+def resume_workflow_stream(
+    graph: Any,
+    thread_id: str,
+    approved: bool,
+    actor: str,
+    plan_hash: str,
+    comment: str = "",
+    on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> Generator[dict[str, Any], None, None]:
+    """Resumes a paused HITL workflow and yields commit or Saga rollback events."""
+    cfg = {"configurable": {"thread_id": thread_id}}
+    snapshot = graph.get_state(cfg)
+    emitted = len((snapshot.values or {}).get("audit_events", []))
+
+    resume_cmd = Command(resume={
+        "approved": approved,
+        "actor": actor,
+        "plan_hash": plan_hash,
+        "comment": comment,
+    })
+
+    for chunk in graph.stream(resume_cmd, config=cfg, stream_mode="updates"):
+        events, emitted = _extract_stream_events(thread_id, chunk, emitted)
+        for ev in events:
+            if on_event:
+                on_event(ev)
+            yield ev
+
+
+def get_workflow_interrupt(graph: Any, thread_id: str) -> Optional[dict[str, Any]]:
+    """Returns pending HITL interrupt payload for a thread_id, or None if not paused."""
+    cfg = {"configurable": {"thread_id": thread_id}}
+    snapshot = graph.get_state(cfg)
+    for task in getattr(snapshot, "tasks", []) or []:
+        if getattr(task, "interrupts", None):
+            return {
+                "thread_id": thread_id,
+                **task.interrupts[0].value,
+            }
+    return None
