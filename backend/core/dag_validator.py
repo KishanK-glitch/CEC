@@ -1,5 +1,5 @@
 from collections import deque
-from core.schemas import DAGNode, ProposedDAG, TaskType, WorkflowRequest
+from core.schemas import ProposedDAG, TaskType, WorkflowRequest
 
 
 class DAGValidationError(Exception):

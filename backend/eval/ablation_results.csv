@@ -1,0 +1,4 @@
+variant,conflict_resolution_pct,tier1_violation_pct,double_booking_pct,rollback_integrity_pct
+Baseline 1: Single LLM,0.0,0.0,100.0,0.0
+Baseline 2: Unconstrained Multi-Agent,100.0,0.0,100.0,0.0
+Ours: Neuro-Symbolic + Saga,100.0,0.0,0.0,100.0
