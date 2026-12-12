@@ -54,6 +54,7 @@ def acquire_resource_hold(req: WorkflowRequest, ttl_minutes: int = 15) -> dict[s
     with get_conn() as conn:
         with conn.cursor() as cur:
             # 1. Purge expired soft holds for this slot
+            # 1. Purge expired soft holds for this slot AND release their frozen budgets atomically
             cur.execute("""
                 UPDATE venue_bookings
                 SET status = 'EXPIRED'
@@ -61,19 +62,33 @@ def acquire_resource_hold(req: WorkflowRequest, ttl_minutes: int = 15) -> dict[s
                   AND event_date = %s::date
                   AND time_slot = %s
                   AND status = 'SOFT_HOLD'
-                  AND expires_at <= NOW();
+                  AND expires_at <= NOW()
+                RETURNING hold_id;
             """, (req.venue_id, req.event_date, req.time_slot))
+            expired_holds = [r["hold_id"] for r in cur.fetchall()]
 
+            for exp_hold_id in expired_holds:
+                cur.execute("""
+                    UPDATE budget_holds
+                    SET status = 'RELEASED'
+                    WHERE hold_id = %s AND status = 'FROZEN'
+                    RETURNING department, amount;
+                """, (exp_hold_id,))
+                exp_budget = cur.fetchone()
+                if exp_budget:
+                    cur.execute("""
+                        UPDATE department_budgets
+                        SET available_budget = available_budget + %s,
+                            frozen_budget = GREATEST(0, frozen_budget - %s)
+                        WHERE department = %s;
+                    """, (exp_budget["amount"], exp_budget["amount"], exp_budget["department"]))
             # 2. Atomic venue lock via partial UNIQUE index
             cur.execute("""
                 INSERT INTO venue_bookings (hold_id, request_id, venue_id, event_date, time_slot, status, expires_at)
                 VALUES (%s, %s, %s, %s::date, %s, 'SOFT_HOLD', %s)
-                ON CONFLICT (venue_id, event_date, time_slot)
-                WHERE status IN ('SOFT_HOLD', 'CONFIRMED')
-                DO NOTHING
+                ON CONFLICT DO NOTHING
                 RETURNING hold_id;
             """, (hold_id, req.request_id, req.venue_id, req.event_date, req.time_slot, expires_at))
-
             if not cur.fetchone():
                 alts = _find_alternative_venues(cur, req.event_date, req.time_slot, req.headcount)
                 return {
@@ -117,11 +132,17 @@ def saga_commit(hold_id: str) -> None:
             cur.execute("""
                 UPDATE venue_bookings
                 SET status = 'CONFIRMED'
-                WHERE hold_id = %s AND status = 'SOFT_HOLD'
+                WHERE hold_id = %s
+                  AND status = 'SOFT_HOLD'
+                  AND expires_at > NOW()
                 RETURNING request_id;
             """, (hold_id,))
             v_row = cur.fetchone()
-            req_id = v_row["request_id"] if v_row else hold_id
+            if not v_row:
+                raise ValueError(
+                    f"Cannot commit hold '{hold_id}': reservation is missing, expired, or already finalized."
+                )
+            req_id = v_row["request_id"]
 
             cur.execute("""
                 UPDATE budget_holds
@@ -133,14 +154,9 @@ def saga_commit(hold_id: str) -> None:
             if b_row:
                 cur.execute("""
                     UPDATE department_budgets
-                    SET frozen_budget = frozen_budget - %s
+                    SET frozen_budget = GREATEST(0, frozen_budget - %s)
                     WHERE department = %s;
                 """, (b_row["amount"], b_row["department"]))
-
-            cur.execute("""
-                INSERT INTO audit_logs (request_id, node_name, status, message, metadata)
-                VALUES (%s, 'SAGA_ENGINE', 'PASSED', 'Booking confirmed and frozen budget deducted.', %s::jsonb);
-            """, (req_id, json.dumps({"hold_id": hold_id})))
 
 
 def saga_rollback(hold_id: str, reason: str = "Workflow rejected or renegotiated") -> None:

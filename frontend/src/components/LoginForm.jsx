@@ -62,7 +62,7 @@ export default function LoginForm({
     portal === 'faculty';
 
   const isDemo =
-    import.meta.env.VITE_DEMO_MODE ===
+    import.meta.env.VITE_DEMO_AUTH ===
     'true';
 
   const credentials =

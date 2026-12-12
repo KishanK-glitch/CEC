@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import uuid
 from collections import deque
@@ -13,9 +14,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from agents.llm import propose_dag, propose_negotiation
-from core.schemas import DAGNode, NegotiationProposal, ProposedDAG, TaskType, WorkflowRequest
-
 from agents.graph import (
     build_workflow_graph,
     get_workflow_interrupt,
@@ -23,18 +21,23 @@ from agents.graph import (
     resume_workflow_stream,
     stream_workflow,
 )
+from agents.llm import propose_dag, propose_negotiation
 from core.policy_engine import evaluate_policy, sync_bylaws_to_db
+from core.schemas import DAGNode, NegotiationProposal, ProposedDAG, TaskType, WorkflowRequest
 from db.database import DATABASE_URL, close_pool, get_conn, init_db, open_pool, seed_db
 from db.transactions import acquire_resource_hold, log_audit_event, saga_commit, saga_rollback
 
 load_dotenv()
 
-DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() == "true"
+DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+
 DEMO_USERS = {
     "Student": {"role": "Student", "rank": 0},
-    "HOD": {"role": "HOD", "rank": 1},
-    "Dean": {"role": "Dean", "rank": 2},
-    "Principal": {"role": "Principal", "rank": 3},
+    "TG": {"role": "TG", "rank": 1},
+    "CA": {"role": "CA", "rank": 2},
+    "HOD": {"role": "HOD", "rank": 3},
+    "Dean": {"role": "Dean", "rank": 4},
+    "Principal": {"role": "Principal", "rank": 5},
 }
 
 # --- Global Runtime State ---
@@ -64,11 +67,16 @@ def _persist_and_broadcast(ev: dict[str, Any]) -> None:
             metadata=ev.get("detail", {}),
         )
     except Exception:
-        pass
+        logging.getLogger("uvicorn.error").exception(
+            "Failed to persist audit event %s for request %s",
+            ev.get("event", "step_update"),
+            ev.get("thread_id", "SYSTEM"),
+        )
     broadcast_event(ev)
 
+
 def _resilient_planner(req: WorkflowRequest, prev_error: Optional[str] = None) -> ProposedDAG:
-    """Calls Kishan's Gemini planner first; falls back cleanly if Gemini returns 503/429."""
+    """Calls Gemini planner first; falls back cleanly if Gemini returns 503/429."""
     try:
         return propose_dag(req, prev_error)
     except Exception:
@@ -80,7 +88,12 @@ def _resilient_planner(req: WorkflowRequest, prev_error: Optional[str] = None) -
                 DAGNode(task=TaskType.FIRE_SAFETY_CHECK, depends_on=[TaskType.CHECK_VENUE], reason="Verify capacity"),
                 DAGNode(
                     task=TaskType.POLICY_GATE,
-                    depends_on=[TaskType.CHECK_VENUE, TaskType.CHECK_BUDGET, TaskType.VERIFY_ACADEMIC_CALENDAR, TaskType.FIRE_SAFETY_CHECK],
+                    depends_on=[
+                        TaskType.CHECK_VENUE,
+                        TaskType.CHECK_BUDGET,
+                        TaskType.VERIFY_ACADEMIC_CALENDAR,
+                        TaskType.FIRE_SAFETY_CHECK,
+                    ],
                     reason="Evaluate Tier-1/Tier-2 bylaws",
                 ),
                 DAGNode(task=TaskType.REQUEST_HITL, depends_on=[TaskType.POLICY_GATE], reason="Escalate if required"),
@@ -90,17 +103,22 @@ def _resilient_planner(req: WorkflowRequest, prev_error: Optional[str] = None) -
 
 
 def _resilient_negotiator(req: WorkflowRequest, reason: str, alts: list[dict]) -> NegotiationProposal:
-    """Calls Kishan's Gemini negotiator first; falls back deterministically on 503/429."""
+    """Calls Gemini negotiator first; falls back deterministically on 503/429."""
     try:
         return propose_negotiation(req, reason, alts)
     except Exception:
-        alt_venue = alts[0]["venue_id"] if alts else ("MAIN_AUDITORIUM" if req.venue_id != "MAIN_AUDITORIUM" else "SEM_HALL_B")
+        alt_venue = (
+            alts[0]["venue_id"]
+            if alts
+            else ("MAIN_AUDITORIUM" if req.venue_id != "MAIN_AUDITORIUM" else "SEM_HALL_B")
+        )
         return NegotiationProposal(
             new_venue_id=alt_venue,
             new_event_date="2026-12-23" if "blackout" in reason.lower() else req.event_date,
             new_time_slot="14:00-17:00" if req.time_slot == "10:00-13:00" else "10:00-13:00",
             rationale="Fallback deterministic renegotiation triggered due to upstream LLM 503.",
         )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -247,7 +265,6 @@ async def submit_request(
     )
     active_threads.add(req_id)
 
-    # Fire LangGraph execution on a worker thread so SSE streams stay responsive
     asyncio.create_task(asyncio.to_thread(_run_workflow_sync, req))
     return {"request_id": req_id, "thread_id": req_id, "status": "STARTED"}
 
@@ -336,7 +353,11 @@ async def sse_events(replay: bool = Query(default=True)):
         finally:
             sse_subscribers.discard(queue)
 
-    return EventSourceResponse(event_generator(), ping=15)
+    return EventSourceResponse(
+        event_generator(),
+        ping=15,
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/state")
@@ -356,20 +377,26 @@ def get_live_state():
             cur.execute("SELECT * FROM audit_logs ORDER BY event_id DESC LIMIT 100;")
             audit_logs = [dict(r) for r in cur.fetchall()]
 
+            cur.execute("SELECT DISTINCT request_id FROM venue_bookings WHERE status = 'SOFT_HOLD';")
+            db_hold_ids = {r["request_id"] for r in cur.fetchall()}
+
     pending_hitl = []
-    for tid in list(active_threads):
+    pending_errors = []
+    for tid in list(active_threads | db_hold_ids):
         try:
             intr = get_workflow_interrupt(workflow_graph, tid)
             if intr:
                 pending_hitl.append(intr)
-        except Exception:
-            continue
+        except Exception as exc:
+            logging.getLogger("uvicorn.error").exception("HITL lookup failed for %s", tid)
+            pending_errors.append({"thread_id": tid, "error": str(exc)})
 
     return {
         "venues": venues,
         "bookings": bookings,
         "budgets": budgets,
         "pending_hitl": pending_hitl,
+        "pending_errors": pending_errors,
         "audit_logs": audit_logs,
     }
 

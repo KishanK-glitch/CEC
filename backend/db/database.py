@@ -14,13 +14,18 @@ if not DATABASE_URL:
 pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=1,
-    max_size=20,
-    max_idle=120,                           # Close idle connections before Neon drops them
-    check=ConnectionPool.check_connection,  # Auto-discard dead Neon SSL sockets on checkout
+    max_size=10,
+    max_idle=120,
+    max_lifetime=300,
+    check=getattr(ConnectionPool, "check_connection", None),
     kwargs={
-        "row_factory": dict_row,
         "autocommit": False,
-        "prepare_threshold": 0,
+        "prepare_threshold": 0,  # Required for Neon/Supabase PgBouncer poolers
+        "row_factory": dict_row,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
     },
     open=False,
 )

@@ -17,6 +17,7 @@ from core.schemas import (
     WorkflowRequest,
     WorkflowState,
     compute_plan_hash,
+    canonical_plan_json,
 )
 
 MAX_PLANNER_RETRIES = 2
@@ -95,6 +96,7 @@ def build_workflow_graph(
             return {
                 "soft_hold_id": res["soft_hold_id"],
                 "resource_conflict": None,
+                "alternatives": res.get("alternatives", []),
                 "audit_events": events,
             }
 
@@ -103,6 +105,7 @@ def build_workflow_graph(
         return {
             "soft_hold_id": None,
             "resource_conflict": conflict,
+            "alternatives": res.get("alternatives", []),
             "audit_events": events,
         }
 
@@ -112,16 +115,22 @@ def build_workflow_graph(
         events = list(state.get("audit_events", []))
 
         result = eval_fn(req)
-        plan_hash = compute_plan_hash({
+        plan = {
             "request": req.model_dump(),
+            "steps": [{"order": i + 1, "task": t} for i, t in enumerate(state.get("execution_order", []))],
             "soft_hold_id": state.get("soft_hold_id"),
             "policy_status": result.status,
             "required_approver": result.required_approver,
-        })
+            "cited_clauses": result.cited_clauses,
+        }
+        plan_canonical = canonical_plan_json(plan)
+        plan_hash = compute_plan_hash(plan)
 
         events.append(_event("policy_evaluated", result.model_dump()))
         return {
             "policy_result": result.model_dump(),
+            "plan": plan,
+            "plan_canonical": plan_canonical,
             "plan_hash": plan_hash,
             "audit_events": events,
         }
@@ -139,7 +148,7 @@ def build_workflow_graph(
         reason = state.get("resource_conflict") or str(state.get("policy_result", {}).get("violated_rules", []))
         events.append(_event("negotiation_started", {"attempt": attempts, "reason": reason}))
 
-        proposal = negotiator_fn(req, reason, [])
+        proposal = negotiator_fn(req, reason, state.get("alternatives", []))
         updated = req.model_copy(update={
             k: v for k, v in {
                 "venue_id": proposal.new_venue_id,
@@ -163,11 +172,14 @@ def build_workflow_graph(
         policy = PolicyResult.model_validate(state["policy_result"])
         hold_id = state.get("soft_hold_id")
         events = list(state.get("audit_events", []))
+        
 
         if policy.status == "HITL_REQUIRED":
             decision = interrupt({
                 "required_approver": policy.required_approver,
                 "plan_hash": state["plan_hash"],
+                "plan": state.get("plan"),
+                "plan_canonical": state.get("plan_canonical"),
                 "request": state["request"],
                 "cited_clauses": policy.cited_clauses,
             })
@@ -175,13 +187,13 @@ def build_workflow_graph(
             if decision.get("plan_hash") != state["plan_hash"]:
                 if hold_id:
                     rollback_fn(hold_id)
-                events.append(_event("saga_rollback_completed", {"reason": "plan_hash_mismatch"}))
+                events.append(_event("saga_rollback_completed", {"reason": "stale_plan_hash", "actor": decision.get("actor"), "comment": decision.get("comment")}))
                 return {"final_status": "REJECTED_STALE_PLAN", "hitl_decision": decision, "audit_events": events}
 
             if not decision.get("approved", False):
                 if hold_id:
                     rollback_fn(hold_id)
-                events.append(_event("saga_rollback_completed", {"reason": "hitl_rejected", "actor": decision.get("actor")}))
+                events.append(_event("saga_rollback_completed", {"reason": "hitl_rejected", "hold_id": hold_id, "actor": decision.get("actor"), "comment": decision.get("comment")}))
                 return {"final_status": "REJECTED_BY_HITL", "hitl_decision": decision, "audit_events": events}
 
         if hold_id:
@@ -233,17 +245,24 @@ def init_postgres_checkpointer(db_url: str) -> tuple[PostgresSaver, ConnectionPo
     """Initialize LangGraph PostgresSaver safely for Neon/Supabase pooled connections."""
     pool = ConnectionPool(
         conninfo=db_url,
+        min_size=1,
         max_size=10,
+        max_idle=120,
+        max_lifetime=300,
+        check=getattr(ConnectionPool, "check_connection", None),
         kwargs={
             "autocommit": True,
             "prepare_threshold": 0,  # Required for Neon/Supabase PgBouncer poolers
             "row_factory": dict_row,
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
         },
     )
     checkpointer = PostgresSaver(pool)
     checkpointer.setup()
     return checkpointer, pool
-
 
 def _derive_status(node_name: str, update: dict[str, Any]) -> str:
     if node_name == "__interrupt__":
@@ -352,10 +371,20 @@ def get_workflow_interrupt(graph: Any, thread_id: str) -> Optional[dict[str, Any
     """Returns pending HITL interrupt payload for a thread_id, or None if not paused."""
     cfg = {"configurable": {"thread_id": thread_id}}
     snapshot = graph.get_state(cfg)
+    values = snapshot.values or {}
     for task in getattr(snapshot, "tasks", []) or []:
         if getattr(task, "interrupts", None):
+            payload = dict(task.interrupts[0].value)
+            plan = payload.get("plan") or values.get("plan")
+            plan_canonical = payload.get("plan_canonical") or values.get("plan_canonical")
+            if plan and not plan_canonical:
+                plan_canonical = canonical_plan_json(plan)
+            if plan is not None:
+                payload["plan"] = plan
+            if plan_canonical is not None:
+                payload["plan_canonical"] = plan_canonical
             return {
                 "thread_id": thread_id,
-                **task.interrupts[0].value,
+                **payload,
             }
     return None

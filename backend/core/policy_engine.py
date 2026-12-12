@@ -206,7 +206,21 @@ def evaluate_policy(req: WorkflowRequest) -> PolicyResult:
             f"[{hit['rule_id']} {hit['version']} | ACTIVE | Tier-2 | sim={sim:.2f}] {hit['text']}"
         )
         if hit["conflict_group"] and sim >= SIMILARITY_CONFIDENCE_THRESHOLD:
-            conflict_buckets[hit["conflict_group"]].append(hit["rule_id"])
+            rule_id = hit["rule_id"]
+            if rule_id in ("BYLAW-2.3", "BYLAW-2.4"):
+                overnight_context = (
+                    "overnight" in req.raw_text.lower()
+                    or "24-hour" in req.raw_text.lower()
+                    or "hackathon" in req.raw_text.lower()
+                    or req.time_slot.endswith(("20:00", "21:00", "22:00", "23:00"))
+                )
+                relevant = (rule_id == "BYLAW-2.4" and overnight_context) or (
+                    rule_id == "BYLAW-2.3" and not overnight_context
+                )
+                if relevant:
+                    conflict_buckets[hit["conflict_group"]].append(rule_id)
+            else:
+                conflict_buckets[hit["conflict_group"]].append(rule_id)
 
     # Fail-Closed Check 1: Conflicting ACTIVE Tier-2 bylaws detected
     for group, rule_ids in conflict_buckets.items():
@@ -219,7 +233,12 @@ def evaluate_policy(req: WorkflowRequest) -> PolicyResult:
             break
 
     # Fail-Closed Check 2: Low retrieval confidence on ambiguous non-trivial requests
-    if not fail_closed_reason and tier2_hits and top_similarity < SIMILARITY_CONFIDENCE_THRESHOLD:
+    if (
+        not fail_closed_reason
+        and required_approver is not None
+        and tier2_hits
+        and top_similarity < SIMILARITY_CONFIDENCE_THRESHOLD
+    ):
         required_approver = _escalate_approver(required_approver, "HOD")
         fail_closed_reason = (
             f"Low Tier-2 bylaw retrieval confidence (top similarity={top_similarity:.2f} < "

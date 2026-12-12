@@ -126,7 +126,7 @@ export async function loginDemo({
   role,
 }) {
   if (
-    import.meta.env.VITE_DEMO_MODE !== 'true'
+    import.meta.env.VITE_DEMO_AUTH !== 'true'
   ) {
     throw new Error(
       'Demo authentication is disabled.'
@@ -221,7 +221,7 @@ export async function loginDemo({
 
 export function restoreDemoUser(session) {
   if (
-    import.meta.env.VITE_DEMO_MODE !== 'true'
+    import.meta.env.VITE_DEMO_AUTH !== 'true'
   ) {
     return null;
   }

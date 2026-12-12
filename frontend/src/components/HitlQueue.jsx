@@ -177,34 +177,25 @@ function formatFileSize(value) {
   ).toFixed(2)} MB`;
 }
 
-async function verifyPlanHash(plan, expectedHash) {
-  if (!plan || !expectedHash) {
-    throw new Error(
-      'Execution plan or plan hash is missing.'
-    );
+// Hashes the backend's canonical plan string verbatim (no re-serialization),
+// so Python and JS can never disagree on key order / spacing / float format.
+async function verifyPlanHash(plan, expectedHash, canonical) {
+  if ((!plan && !canonical) || !expectedHash) {
+    throw new Error('Execution plan or plan hash is missing.');
   }
 
   if (!globalThis.crypto?.subtle) {
-    throw new Error(
-      'Plan verification requires localhost or HTTPS.'
-    );
+    throw new Error('Plan verification requires localhost or HTTPS.');
   }
 
   const encoded = new TextEncoder().encode(
-    JSON.stringify(plan)
+    canonical ?? JSON.stringify(plan)
   );
 
-  const buffer = await crypto.subtle.digest(
-    'SHA-256',
-    encoded
-  );
+  const buffer = await crypto.subtle.digest('SHA-256', encoded);
 
-  const calculatedHash = Array.from(
-    new Uint8Array(buffer)
-  )
-    .map((byte) =>
-      byte.toString(16).padStart(2, '0')
-    )
+  const calculatedHash = Array.from(new Uint8Array(buffer))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
     .join('');
 
   if (calculatedHash !== expectedHash) {
@@ -605,6 +596,7 @@ function PolicyCitations({ citations }) {
 function PlanIntegrity({
   plan,
   planHash,
+  canonical,
 }) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
@@ -618,7 +610,7 @@ function PlanIntegrity({
 
     setVerification('checking');
 
-    verifyPlanHash(plan, planHash)
+    verifyPlanHash(plan, planHash, canonical)
       .then(() => {
         if (!cancelled) {
           setVerification('verified');
@@ -633,7 +625,7 @@ function PlanIntegrity({
     return () => {
       cancelled = true;
     };
-  }, [plan, planHash]);
+  }, [plan, planHash, canonical]);
 
   useEffect(() => {
     return () => clearTimeout(timerRef.current);
@@ -1167,6 +1159,7 @@ function DecisionDialog({
             <PlanIntegrity
               plan={item.plan}
               planHash={item.plan_hash}
+              canonical={item.plan_canonical}
             />
 
             <div>
@@ -1509,6 +1502,7 @@ function ApprovalCard({
         <PlanIntegrity
           plan={item.plan}
           planHash={item.plan_hash}
+          canonical={item.plan_canonical}
         />
 
         {(isApproved || isRejected) && (
@@ -2096,7 +2090,8 @@ export default function HitlQueue({
     try {
       await verifyPlanHash(
         current.plan,
-        current.plan_hash
+        current.plan_hash,
+        current.plan_canonical
       );
 
       const latest = latestApprovals.current.find(

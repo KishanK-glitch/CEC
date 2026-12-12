@@ -9,3 +9,9 @@ frontend/node_modules/
 frontend/dist/
 .pytest_cache/
 .DS_Store
+
+.env
+backend/.env
+node_modules/
+__pycache__/
+*.zip
